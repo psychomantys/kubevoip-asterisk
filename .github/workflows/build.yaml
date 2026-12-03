@@ -69,6 +69,8 @@ jobs:
           test -f /usr/lib/asterisk/modules/app_audiosocket.so
           test -f /usr/lib/asterisk/modules/chan_audiosocket.so
           test -f /usr/lib/asterisk/modules/res_audiosocket.so
+          test -f /usr/lib/asterisk/modules/res_agi.so
+          test -f /usr/lib/asterisk/modules/res_speech.so
           '
 
   publish:
