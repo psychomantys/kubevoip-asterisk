@@ -66,11 +66,17 @@ jobs:
           docker pull "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}"
           docker run --rm --entrypoint asterisk "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}" -V
           docker run --rm --entrypoint sh "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}" -c '
+          set -e
           test -f /usr/lib/asterisk/modules/app_audiosocket.so
           test -f /usr/lib/asterisk/modules/chan_audiosocket.so
           test -f /usr/lib/asterisk/modules/res_audiosocket.so
           test -f /usr/lib/asterisk/modules/res_agi.so
           test -f /usr/lib/asterisk/modules/res_speech.so
+          test -f /usr/lib/asterisk/modules/res_srtp.so
+          test -f /usr/lib/asterisk/modules/codec_opus_open_source.so
+          test -f /usr/lib/asterisk/modules/res_format_attr_opus.so
+          test -f /usr/lib/asterisk/modules/res_pjsip_logger.so
+          ! ldd /usr/lib/asterisk/modules/res_srtp.so /usr/lib/asterisk/modules/codec_opus_open_source.so | grep -q "not found"
           '
 
   publish:
