@@ -1,108 +1,290 @@
 name: Build
 on:
+  pull_request:
   push:
+    branches: [main]
     tags: ["v*.*.*"]
-permissions:
-  attestations: write
-  contents: read
-  id-token: write
-  packages: write
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  IMAGE_NAME: kubevoip-asterisk
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  DOCKERFILE: Dockerfile
+  # Space separated module names (without .so) that must exist in the image.
+  TEST_MODULES: >-
+    app_audiosocket chan_audiosocket res_audiosocket res_agi res_speech
+    res_srtp codec_opus_open_source res_format_attr_opus res_pjsip_logger
+  # The first entry is the one tested. Keys: platform (required), runner (default ubuntu-latest), qemu (default false).
+  PLATFORMS: |
+    [
+      {"platform": "linux/amd64", "runner": "ubuntu-latest"},
+      {"platform": "linux/arm64", "runner": "ubuntu-26.04-arm"}
+    ]
 jobs:
-  meta:
+  setup:
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
-      image: ${{ steps.meta.outputs.image }}
+      matrix: ${{ steps.setup.outputs.matrix }}
+      test: ${{ steps.setup.outputs.test }}
+      count: ${{ steps.setup.outputs.count }}
+      image: ${{ steps.setup.outputs.image }}
     steps:
-      - id: meta
-        run: echo "image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+      - id: setup
+        run: |
+          set -euo pipefail
+          # platform_pair is used in registry tags, cache scopes and artifact names, so only [A-Za-z0-9_.-] is allowed.
+          matrix="$(jq -c 'map(. + {
+            runner: (.runner // "ubuntu-latest"),
+            qemu: (.qemu // false),
+            platform_pair: (.platform | gsub("[^A-Za-z0-9_.-]"; "-"))
+          })' <<< "${PLATFORMS}")"
+          if jq -e 'map(.platform_pair) | length != (unique | length)' <<< "${matrix}" > /dev/null; then
+            echo "::error::PLATFORMS has duplicated platforms"
+            exit 1
+          fi
+          {
+            echo "matrix=${matrix}"
+            echo "test=$(jq -c '[.[0]]' <<< "${matrix}")"
+            echo "count=$(jq length <<< "${matrix}")"
+            echo "image=${REGISTRY,,}/${IMAGE_NAME,,}"
+          } | tee -a "${GITHUB_OUTPUT}"
 
-  build-images:
-    name: build ${{ matrix.image }} (${{ matrix.platform }})
-    needs: meta
+  build:
+    name: build ${{ matrix.platform }}
+    needs: setup
+    permissions:
+      contents: read
+      packages: read
     strategy:
+      fail-fast: true
       matrix:
-        include:
-          - image: kubevoip-asterisk
-            file: Dockerfile
-            runner: ubuntu-24.04
-            platform: linux/amd64
-            arch: amd64
-          - image: kubevoip-asterisk
-            file: Dockerfile
-            runner: ubuntu-24.04-arm
-            platform: linux/arm64
-            arch: arm64
+        include: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: ${{ needs.setup.outputs.image }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: docker/setup-buildx-action@v4.1.0
-      - uses: docker/login-action@v4.2.0
+      - uses: actions/checkout@v7
         with:
-          registry: ghcr.io
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.platform }}
+      - uses: docker/setup-buildx-action@v4
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
-        uses: docker/build-push-action@v7.2.0
+      - uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.file }}
+          file: ${{ env.DOCKERFILE }}
           platforms: ${{ matrix.platform }}
-          push: true
-          tags: ${{ needs.meta.outputs.image }}:${{ github.ref_name }}-${{ matrix.arch }}
-          cache-from: type=gha,scope=build-${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,scope=build-${{ matrix.image }}-${{ matrix.arch }},mode=max
-      - name: Attest architecture image
-        uses: actions/attest-build-provenance@v4.1.0
+          push: false
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.platform_pair }}
+          cache-to: type=gha,scope=${{ matrix.platform_pair }},mode=max
+
+  test:
+    name: test ${{ matrix.platform }}
+    needs: [setup, build]
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include: ${{ fromJson(needs.setup.outputs.test) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: ${{ needs.setup.outputs.image }}
+      TEST_IMAGE: kubevoip-asterisk:test
+    steps:
+      - uses: actions/checkout@v7
         with:
-          subject-name: ${{ needs.meta.outputs.image }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-      - name: Verify Asterisk image contents
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.platform }}
+      - uses: docker/setup-buildx-action@v4
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ env.DOCKERFILE }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ env.TEST_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.platform_pair }}
+      - name: Smoke test
         env:
-          IMAGE: ${{ needs.meta.outputs.image }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          docker pull "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}"
-          docker run --rm --entrypoint asterisk "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}" -V
-          docker run --rm --entrypoint sh "${IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}" -c '
+          set -euo pipefail
+          docker run --rm --platform "${PLATFORM}" --entrypoint asterisk "${TEST_IMAGE}" -V
+          docker run --rm --platform "${PLATFORM}" -e TEST_MODULES --entrypoint sh "${TEST_IMAGE}" -c '
           set -e
-          test -f /usr/lib/asterisk/modules/app_audiosocket.so
-          test -f /usr/lib/asterisk/modules/chan_audiosocket.so
-          test -f /usr/lib/asterisk/modules/res_audiosocket.so
-          test -f /usr/lib/asterisk/modules/res_agi.so
-          test -f /usr/lib/asterisk/modules/res_speech.so
-          test -f /usr/lib/asterisk/modules/res_srtp.so
-          test -f /usr/lib/asterisk/modules/codec_opus_open_source.so
-          test -f /usr/lib/asterisk/modules/res_format_attr_opus.so
-          test -f /usr/lib/asterisk/modules/res_pjsip_logger.so
-          ! ldd /usr/lib/asterisk/modules/res_srtp.so /usr/lib/asterisk/modules/codec_opus_open_source.so | grep -q "not found"
+          for module in ${TEST_MODULES}; do
+            test -f "/usr/lib/asterisk/modules/${module}.so" || { echo "missing module: ${module}"; exit 1; }
+          done
+          ! ldd /usr/sbin/asterisk /usr/lib/asterisk/modules/*.so | grep "not found"
           '
 
-  publish:
-    needs: [meta, build-images]
-    runs-on: ubuntu-latest
+  publish-arch:
+    name: publish-arch ${{ matrix.platform }}
+    if: github.event_name != 'pull_request'
+    needs: [setup, build, test]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJson(needs.setup.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: ${{ needs.setup.outputs.image }}
+      PUSH: ${{ startsWith(github.ref, 'refs/tags/') }}
     steps:
-      - uses: docker/setup-buildx-action@v4.1.0
-      - uses: docker/login-action@v4.2.0
+      - uses: actions/checkout@v7
         with:
-          registry: ghcr.io
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.platform }}
+      - uses: docker/setup-buildx-action@v4
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create multi-architecture image manifests
-        id: manifest
-        env:
-          IMAGE: ${{ needs.meta.outputs.image }}
-        run: |
-          docker buildx imagetools create \
-            --tag "${IMAGE}:${GITHUB_REF_NAME}" \
-            "${IMAGE}:${GITHUB_REF_NAME}-amd64" \
-            "${IMAGE}:${GITHUB_REF_NAME}-arm64"
-          digest="$(docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME}" --format '{{ .Manifest.Digest }}')"
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-      - name: Attest multi-architecture image
-        uses: actions/attest-build-provenance@v4.1.0
+      # On main this only refreshes the registry cache; images are pushed (by digest) only on tags.
+      - id: build
+        uses: docker/build-push-action@v7
         with:
-          subject-name: ${{ needs.meta.outputs.image }}
+          context: .
+          file: ${{ env.DOCKERFILE }}
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || '' }}
+          sbom: ${{ env.PUSH == 'true' }}
+          provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
+          cache-from: type=gha,scope=${{ matrix.platform_pair }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.platform_pair }},mode=max
+      - uses: actions/attest@v4
+        if: env.PUSH == 'true'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Export digest
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
+        if: env.PUSH == 'true'
+        with:
+          name: digests-${{ matrix.platform_pair }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [setup, publish-arch]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      IMAGE: ${{ needs.setup.outputs.image }}
+      EXPECTED: ${{ needs.setup.outputs.count }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+      - name: Check digests
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          found="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "${found}" -ne "${EXPECTED}" ]; then
+            echo "::error::expected ${EXPECTED} digests, found ${found}"
+            exit 1
+          fi
+      - id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-architecture image manifest
+        id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do args+=(--tag "${tag}"); done < <(jq -r '.tags[]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
+          while IFS= read -r annotation; do args+=(--annotation "${annotation}"); done < <(jq -r '.annotations[]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")
+          for digest in *; do args+=("${IMAGE}@sha256:${digest}"); done
+          docker buildx imagetools create "${args[@]}"
+          ref="$(jq -r '.tags[0]' <<< "${DOCKER_METADATA_OUTPUT_JSON}")"
+          docker buildx imagetools inspect "${ref}"
+          echo "digest=$(docker buildx imagetools inspect "${ref}" --format '{{ .Manifest.Digest }}')" >> "${GITHUB_OUTPUT}"
+      - uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
