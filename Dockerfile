@@ -1,15 +1,30 @@
-FROM debian:bookworm-slim AS builder
-ARG ASTERISK_VERSION=22.10.0
-ARG ASTERISK_SHA256=27e49d483efb0739faf7d0a17a9e55f88439347ed9668f24eea909440473c32e
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl libedit-dev libjansson-dev libsqlite3-dev \
-    libpq-dev libssl-dev libxml2-dev libxslt1-dev pkg-config unixodbc-dev uuid-dev && rm -rf /var/lib/apt/lists/*
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim AS builder
+ARG TARGETARCH
+ARG ASTERISK_VERSION=22.12.0
+ARG ASTERISK_SHA256=f8b2ba98aac6c4ff3376bc0a2868bea6ed577ca684efb7ec739ae6e8ce6e35e2
+ENV CCACHE_DIR=/root/.ccache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates ccache curl libedit-dev libjansson-dev libsqlite3-dev \
+    libpq-dev libssl-dev libxml2-dev libxslt1-dev pkg-config unixodbc-dev uuid-dev
 WORKDIR /src
-RUN curl -fsSLO "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-${ASTERISK_VERSION}.tar.gz" \
- && echo "${ASTERISK_SHA256}  asterisk-${ASTERISK_VERSION}.tar.gz" | sha256sum -c - \
- && tar -xzf "asterisk-${ASTERISK_VERSION}.tar.gz"
+RUN --mount=type=cache,target=/cache/downloads \
+    tarball="/cache/downloads/asterisk-${ASTERISK_VERSION}.tar.gz" \
+ && if [ ! -f "${tarball}" ]; then \
+      curl -fsSL --retry 5 --retry-all-errors -o "${tarball}.tmp" "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-${ASTERISK_VERSION}.tar.gz" \
+      && mv "${tarball}.tmp" "${tarball}"; \
+    fi \
+ && echo "${ASTERISK_SHA256}  ${tarball}" | sha256sum -c - \
+ && tar -xzf "${tarball}"
 WORKDIR /src/asterisk-${ASTERISK_VERSION}
-RUN ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --with-pjproject-bundled \
+RUN --mount=type=cache,id=ccache-${TARGETARCH},target=/root/.ccache \
+    --mount=type=cache,target=/cache/externals \
+    CC="ccache gcc" ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --with-pjproject-bundled \
+    --with-externals-cache=/cache/externals --with-sounds-cache=/cache/externals \
  && make menuselect.makeopts \
  && menuselect/menuselect --disable-all \
     --enable CORE-SOUNDS-EN-ALAW \
@@ -20,17 +35,21 @@ RUN ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --with-pjpr
     --enable res_pjsip_endpoint_identifier_ip --enable res_pjsip_endpoint_identifier_user --enable res_pjsip_header_funcs --enable res_pjsip_mwi --enable res_pjsip_outbound_publish \
     --enable res_pjsip_pubsub --enable res_pjsip_registrar --enable res_pjsip_sdp_rtp --enable res_adsi --enable res_config_odbc --enable res_odbc --enable res_rtp_asterisk --enable res_smdi \
     --enable res_geolocation --enable res_statsd menuselect.makeopts \
- && make -j"$(nproc)" && make DESTDIR=/out install
+ && make -j"$(nproc)" && make DESTDIR=/out install \
+ && ccache --show-stats
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/kubevoip/kubevoip-asterisk" \
       org.opencontainers.image.title="KubeVoIP Asterisk" \
       org.opencontainers.image.description="Asterisk runtime image for KubeVoIP" \
       org.opencontainers.image.licenses="MIT"
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libedit2 libjansson4 libpq5 libsqlite3-0 libssl3 libxml2 libxslt1.1 libuuid1 odbc-postgresql \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    libedit2 libjansson4 libpq5 libsqlite3-0 libssl3t64 libxml2 libxslt1.1 libuuid1 odbc-postgresql \
     python3-minimal python3-psycopg tini unixodbc \
- && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 1000 asterisk && useradd --uid 1000 --gid 1000 --home-dir /var/lib/asterisk asterisk
 COPY --from=builder /out/usr/ /usr/
 COPY --from=builder /out/var/lib/asterisk/ /var/lib/asterisk/
